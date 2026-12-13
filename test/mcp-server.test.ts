@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -6,8 +9,15 @@ import { server } from "../src/index.js";
 
 describe("MCP Server Integration: Tools, Schemas, Resources & Prompts", () => {
   let client: Client;
+  let tmpBackupDir: string;
 
   before(async () => {
+    tmpBackupDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-server-test-"));
+    process.env.SPOTIFY_CLIENT_ID ??= "mock_client_id";
+    process.env.SPOTIFY_CLIENT_SECRET ??= "mock_client_secret";
+    process.env.SPOTIFY_REFRESH_TOKEN ??= "mock_refresh_token";
+    process.env.SPOTIFY_BACKUP_DIR ??= tmpBackupDir;
+
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     client = new Client({ name: "mcp-test-runner", version: "1.0.0" }, { capabilities: {} });
     await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
@@ -15,6 +25,7 @@ describe("MCP Server Integration: Tools, Schemas, Resources & Prompts", () => {
 
   after(async () => {
     await client.close();
+    fs.rmSync(tmpBackupDir, { recursive: true, force: true });
   });
 
   it("should register all 15 expected MCP tools with valid schemas", async () => {
