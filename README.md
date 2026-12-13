@@ -20,8 +20,10 @@ Runs locally over **`stdio`**, ensuring minimal footprint (0% idle CPU, ~30–50
 ```mermaid
 flowchart LR
     A["AI Assistant\n(Antigravity / Claude / Cursor)"] -- JSON-RPC (stdio) --> B["mcp-spotify-curator\n(TypeScript / Node.js)"]
-    B -- OAuth 2.0 / REST --> C["Spotify Web API\n(v1/items, /me/tracks, etc.)"]
-    B -- Snapshot JSON --> D["Local Backups\n(~/.cache/mcp-spotify-curator)"]
+    B -- OAuth 2.0 / REST --> C["Spotify Web API\n(v1/items, /me/tracks, /me/player)"]
+    B -- Batch Audio Features --> E["ReccoBeats API\n(Primary BPM / Key / Energy)"]
+    B -- BPM Fallback --> F["Deezer Public API\n(ISRC / Track Search)"]
+    B -- Backups & Audio Cache --> D["Local Storage\n(~/.cache/mcp-spotify-curator)"]
 ```
 
 ---
@@ -32,12 +34,14 @@ flowchart LR
 * **⚡ Modern Spotify API:** Fully migrated to Spotify's updated endpoints (`/items` and `/me/playlists`) to avoid legacy `403 Forbidden` errors.
 * **🧹 Smart Deduplication:** Detects exact URI duplicates AND normalized `Title + Primary Artist` pairs (intelligently ignoring remaster suffixes like ` - Remastered 2011`).
 * **🎵 Personal Musical Context:** Read-only access to user's Liked Songs, Top Artists/Tracks (short/medium/long term), playback history, and current player state.
+* **🎛️ DJ Harmonic & Energy Sequencing:** Enriches playlists with BPM, Camelot Wheel (`1A`–`12B`), and energy via **ReccoBeats** (batch) + **Deezer** fallback + persistent local disk cache—no extra API keys required. Sequences tracks across `warmup_peak_cooldown`, `ramp_up`, `ramp_down`, and `harmonic_flow` curves with `dry_run` preview and automatic backups.
+* **⏯️ Player & Queue Control (with Free Fallback):** Controls remote Spotify Connect playback (`play`, `pause`, `next`, `previous`), lists devices, and manages the queue. Gracefully degrades on non-Premium accounts (`403 PREMIUM_REQUIRED`) via direct `open.spotify.com` links, `currently-playing` fallback, and opt-in `fallback_to_playlist` queuing (`Fila Temporária (MCP)`).
 * **🔁 Resilient:** Automatic token refreshing in-memory and exponential backoff retry on HTTP 429 Rate Limits.
-* **🧩 MCP Native:** Exposes 15 Tools, 4 Resources (`spotify://me/*`), and 3 Curatorial Prompts.
+* **🧩 MCP Native:** Exposes 21 Tools, 4 Resources (`spotify://me/*`), and 4 Curatorial Prompts.
 
 ---
 
-## 🛠️ Exposed MCP Tools (15 Tools)
+## 🛠️ Exposed MCP Tools (21 Tools)
 
 ### 📂 Playlist Operations & Atomic Management
 | Tool | Input Schema | Description |
@@ -66,6 +70,22 @@ flowchart LR
 | `get_recently_played` | `{ limit?: number }` | Fetch user's recent listening history. |
 | `get_current_playback` | `{}` | Inspect the song currently playing on the user's Spotify device. |
 
+### 🎛️ DJ Audio Analysis & Harmonic Sequencing
+| Tool | Input Schema | Description |
+| :--- | :--- | :--- |
+| `analyze_playlist_audio_features` | `{ playlist_id: string, force_refresh?: boolean }` | Enrich tracks with BPM, Camelot Wheel (`1A`–`12B`), energy, danceability, and valence via ReccoBeats + Deezer fallback + local cache (`~/.cache/mcp-spotify-curator/audio-features-cache.json`). |
+| `sequence_playlist_dj_set` | `{ playlist_id: string, profile?: "warmup_peak_cooldown" \| "ramp_up" \| "ramp_down" \| "harmonic_flow", dry_run?: boolean, start_track_uri?: string, force_refresh?: boolean }` | Reorder a playlist as a cohesive DJ set (Camelot compatibility + BPM direct/half-time/double-time + energy curve), preserving 100% of tracks with `dry_run` preview and automatic backup. |
+
+### ⏯️ Player & Queue Control (Spotify Connect + Non-Premium Fallback)
+| Tool | Input Schema | Description |
+| :--- | :--- | :--- |
+| `get_playback_devices` | `{}` | List available Spotify Connect devices (graceful informational fallback on Free accounts). |
+| `get_playback_queue` | `{}` | View currently playing track and upcoming queue (falls back to `currently-playing` on Free accounts). |
+| `control_playback` | `{ action: "play" \| "pause" \| "next" \| "previous", device_id?: string, context_uri?: string, uris?: string[], offset_position?: number, position_ms?: number }` | Control active Spotify playback. Returns `open_urls` on `403 PREMIUM_REQUIRED` or `available_devices` on `404 NO_ACTIVE_DEVICE`. |
+| `add_to_queue` | `{ uris: string[], device_id?: string, fallback_to_playlist?: boolean, fallback_playlist_id?: string, fallback_playlist_name?: string }` | Queue tracks on the active Spotify device. On Free accounts, returns `open_urls` or saves tracks into a temporary playlist (`Fila Temporária (MCP)`) when `fallback_to_playlist=true`. |
+
+> 💡 **Note on Player Control:** Active remote playback and queue modification require **Spotify Premium** and the `user-modify-playback-state` OAuth scope. If upgrading from `v1.1.0`, run `pnpm run auth:setup` once to grant the new scope. All playlist curation, DJ sequencing, and non-Premium fallbacks work seamlessly on Free accounts as well.
+
 ---
 
 ## 🧩 MCP Resources & Prompts
@@ -78,7 +98,8 @@ flowchart LR
 
 ### Prompts
 * `curate-genre-playlist`: Guided workflow to build a thematic or subgenre playlist tailored to the user's taste.
-* `smooth-transition-sorter`: Analyzes and reorders an existing playlist into a cohesive DJ-like progression (warmup, climax, cooldown).
+* `smooth-transition-sorter`: Analyzes BPM, Camelot keys, and energy, then reorders an existing playlist into a cohesive DJ-like progression (`sequence_playlist_dj_set`).
+* `dj-set-builder`: Full DJ set workflow from audio analysis and `dry_run` transition preview to set ordering and optional player/queue playback.
 * `clean-and-deduplicate`: Audits a playlist for duplicates, remasters, and cleans it up with backup confirmation.
 
 ---
@@ -147,7 +168,7 @@ pnpm run auth:setup
 2. Log in and click **Agree**.
 3. The script automatically saves the `SPOTIFY_REFRESH_TOKEN` into your `.env` file!
 
-> 💡 The server refreshes the access token silently every hour. You do not need to run this again unless you revoke access.
+> 💡 The server refreshes the access token silently every hour. If upgrading from `v1.1.0` and you want active playback/queue control (`user-modify-playback-state`), run `pnpm run auth:setup` once to update your refresh token.
 
 ### 4. Build
 
@@ -223,7 +244,10 @@ pnpm run build
 * *"Add 'Resonance - HOME' and 'Midnight City - M83' to the top of my 'Cyberpunk Focus' playlist."*
 * *"Analyze my top artists from the last 6 months and create a brand-new playlist inspired by them."*
 * *"Check for duplicate tracks or repeated remastered versions in my 'Favorites' playlist and clean them up."*
+* *"Analyze the BPM and Camelot keys of my 'Workout' playlist, preview a `warmup_peak_cooldown` DJ set with `dry_run`, and then apply the new order."*
 * *"Reorder my 'Workout' playlist to create a smooth progression from warmup to peak energy and cooldown."*
+* *"Add 'Blinding Lights' and 'After Hours' to my playback queue (or save them to my temporary queue playlist if my account is Free)."*
+* *"Skip to the next track or pause playback on my computer."*
 * *"Undo the last modification to my playlist by restoring the latest local backup snapshot."*
 
 ---

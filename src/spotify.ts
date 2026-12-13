@@ -18,6 +18,17 @@ export interface SpotifyTrack {
   release_date?: string;
   duration_ms?: number;
   added_at?: string;
+  isrc?: string;
+}
+
+interface RawSpotifyTrackItem {
+  uri: string;
+  name: string;
+  artists?: Array<{ name: string }>;
+  album?: { name: string; release_date?: string };
+  duration_ms?: number;
+  external_ids?: { isrc?: string };
+  external_urls?: { spotify: string };
 }
 
 export interface SpotifyArtist {
@@ -50,6 +61,7 @@ export interface SearchTrackResult {
   release_date?: string;
   duration_ms?: number;
   url?: string;
+  isrc?: string;
 }
 
 export interface RecentlyPlayedItem {
@@ -59,6 +71,7 @@ export interface RecentlyPlayedItem {
   artists: string[];
   album?: string;
   duration_ms?: number;
+  isrc?: string;
 }
 
 export interface CurrentPlaybackInfo {
@@ -71,6 +84,119 @@ export interface CurrentPlaybackInfo {
     volume_percent: number | null;
   };
   track?: SpotifyTrack | null;
+}
+
+export interface SpotifyDevice {
+  id: string | null;
+  is_active: boolean;
+  is_private_session: boolean;
+  is_restricted: boolean;
+  name: string;
+  type: string;
+  volume_percent: number | null;
+}
+
+export interface PlaybackDevicesResult {
+  devices: SpotifyDevice[];
+  premium_required?: boolean;
+  fallback_applied?: string;
+  message?: string;
+}
+
+export interface PlaybackQueueResult {
+  currently_playing: SpotifyTrack | null;
+  queue: SpotifyTrack[];
+  premium_required?: boolean;
+  fallback_applied?: "currently_playing_only";
+  message?: string;
+}
+
+export type PlaybackAction = "play" | "pause" | "next" | "previous";
+
+export interface ControlPlaybackOptions {
+  action: PlaybackAction;
+  device_id?: string;
+  context_uri?: string;
+  uris?: string[];
+  offset_position?: number;
+  position_ms?: number;
+}
+
+export interface ControlPlaybackResult {
+  executed: boolean;
+  action: PlaybackAction;
+  device_id?: string;
+  premium_required?: boolean;
+  no_active_device?: boolean;
+  available_devices?: SpotifyDevice[];
+  open_urls?: string[];
+  current_playback?: CurrentPlaybackInfo | null;
+  message: string;
+}
+
+export interface AddToQueueOptions {
+  uris: string[];
+  device_id?: string;
+  fallback_to_playlist?: boolean;
+  fallback_playlist_id?: string;
+  fallback_playlist_name?: string;
+}
+
+export interface AddToQueueResult {
+  executed: boolean;
+  queued_count: number;
+  queued_uris: string[];
+  device_id?: string;
+  premium_required?: boolean;
+  no_active_device?: boolean;
+  available_devices?: SpotifyDevice[];
+  fallback_applied?: "direct_links" | "playlist" | "select_device";
+  fallback_playlist?: {
+    id: string;
+    name: string;
+    url: string;
+    created: boolean;
+    added_tracks: number;
+  };
+  open_urls?: string[];
+  message: string;
+}
+
+export class SpotifyApiError extends Error {
+  public readonly status: number;
+  public readonly reason?: string;
+  public readonly endpoint: string;
+
+  constructor(message: string, status: number, endpoint: string, reason?: string) {
+    super(message);
+    this.name = "SpotifyApiError";
+    this.status = status;
+    this.endpoint = endpoint;
+    this.reason = reason;
+  }
+}
+
+export function isPremiumRequiredError(err: unknown): boolean {
+  if (err instanceof SpotifyApiError) {
+    if (err.status === 403 && err.reason === "PREMIUM_REQUIRED") {
+      return true;
+    }
+    return err.status === 403 && /premium\s+required/i.test(err.message);
+  }
+  return false;
+}
+
+export function isNoActiveDeviceError(err: unknown): boolean {
+  if (err instanceof SpotifyApiError) {
+    if (err.status === 404 && err.reason === "NO_ACTIVE_DEVICE") {
+      return true;
+    }
+    return (
+      err.status === 404 &&
+      (/no\s+active\s+device/i.test(err.message) || /player command failed/i.test(err.message))
+    );
+  }
+  return false;
 }
 
 export interface PlaylistBackupMetadata {
@@ -153,6 +279,60 @@ export function cleanTrackUri(input: string): string {
     return `spotify:track:${trimmed}`;
   }
   return trimmed;
+}
+
+function cleanContextUri(input: string): string {
+  const trimmed = input.trim();
+  if (/^spotify:(playlist|album|artist|show):[a-zA-Z0-9_]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  const urlMatch = trimmed.match(/open\.spotify\.com\/(playlist|album|artist|show)\/([a-zA-Z0-9_]+)/);
+  if (urlMatch) {
+    return `spotify:${urlMatch[1]}:${urlMatch[2]}`;
+  }
+  return trimmed;
+}
+
+export function extractTrackId(input: string): string | null {
+  const uri = cleanTrackUri(input);
+  if (uri.startsWith("spotify:track:")) {
+    const id = uri.slice("spotify:track:".length);
+    return id || null;
+  }
+  return null;
+}
+
+export function spotifyUriToWebUrl(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^https?:\/\/open\.spotify\.com\/.+/i.test(trimmed)) {
+    return trimmed;
+  }
+  const uriMatch = trimmed.match(/^spotify:(track|playlist|album|artist|episode):([a-zA-Z0-9_]+)$/);
+  if (uriMatch) {
+    return `https://open.spotify.com/${uriMatch[1]}/${uriMatch[2]}`;
+  }
+  const cleanedTrack = cleanTrackUri(trimmed);
+  const trackMatch = cleanedTrack.match(/^spotify:track:([a-zA-Z0-9_]+)$/);
+  if (trackMatch) {
+    return `https://open.spotify.com/track/${trackMatch[1]}`;
+  }
+  return null;
+}
+
+function mapRawSpotifyTrack(item: RawSpotifyTrackItem, addedAt?: string): SpotifyTrack {
+  return {
+    uri: item.uri,
+    name: item.name,
+    artists: (item.artists || []).map((a) => a.name),
+    album: item.album?.name,
+    release_date: item.album?.release_date,
+    duration_ms: item.duration_ms,
+    ...(addedAt !== undefined ? { added_at: addedAt } : {}),
+    ...(item.external_ids?.isrc ? { isrc: item.external_ids.isrc } : {}),
+  };
 }
 
 /**
@@ -313,27 +493,45 @@ export class SpotifyClient {
 
       if (!response.ok) {
         let message = response.statusText;
+        let reason: string | undefined;
         try {
-          const errorJson = (await response.json()) as { error?: { message?: string } };
+          const errorJson = (await response.json()) as {
+            error?: { message?: string; reason?: string };
+          };
           if (errorJson?.error?.message) {
             message = errorJson.error.message;
+          }
+          if (errorJson?.error?.reason) {
+            reason = errorJson.error.reason;
           }
         } catch {
           // Fallback para statusText
         }
 
+        const isPremiumReason =
+          reason === "PREMIUM_REQUIRED" || /premium\s+required/i.test(message);
+
         if (
           response.status === 403 &&
+          !isPremiumReason &&
           (endpoint.includes("/me/tracks") ||
             endpoint.includes("/me/top") ||
             endpoint.includes("/me/player"))
         ) {
-          throw new Error(
-            `Spotify API error [403]: ${message}. Dica: Este recurso exige escopos adicionais de leitura do usuário. Execute 'pnpm run auth:setup' no terminal para atualizar suas permissões OAuth.`
+          throw new SpotifyApiError(
+            `Spotify API error [403]: ${message}. Dica: Este recurso exige escopos adicionais do usuário (leitura ou controle de playback). Execute 'pnpm run auth:setup' no terminal para atualizar suas permissões OAuth.`,
+            403,
+            endpoint,
+            reason
           );
         }
 
-        throw new Error(`Spotify API error [${response.status}]: ${message}`);
+        throw new SpotifyApiError(
+          `Spotify API error [${response.status}]: ${message}`,
+          response.status,
+          endpoint,
+          reason
+        );
       }
 
       const text = await response.text();
@@ -396,20 +594,8 @@ export class SpotifyClient {
       const data = await this.request<{
         items: Array<{
           added_at?: string;
-          track?: {
-            uri: string;
-            name: string;
-            artists?: Array<{ name: string }>;
-            album?: { name: string; release_date?: string };
-            duration_ms?: number;
-          } | null;
-          item?: {
-            uri: string;
-            name: string;
-            artists?: Array<{ name: string }>;
-            album?: { name: string; release_date?: string };
-            duration_ms?: number;
-          } | null;
+          track?: RawSpotifyTrackItem | null;
+          item?: RawSpotifyTrackItem | null;
         }>;
         total: number;
         next: string | null;
@@ -422,15 +608,7 @@ export class SpotifyClient {
       for (const entry of data.items) {
         const item = entry.item || entry.track;
         if (item && item.uri) {
-          tracks.push({
-            uri: item.uri,
-            name: item.name,
-            artists: (item.artists || []).map((a) => a.name),
-            album: item.album?.name,
-            release_date: item.album?.release_date,
-            duration_ms: item.duration_ms,
-            added_at: entry.added_at,
-          });
+          tracks.push(mapRawSpotifyTrack(item, entry.added_at));
         }
       }
 
@@ -458,14 +636,7 @@ export class SpotifyClient {
       try {
         const data = await this.request<{
           tracks?: {
-            items: Array<{
-              uri: string;
-              name: string;
-              artists?: Array<{ name: string }>;
-              album?: { name: string; release_date?: string };
-              duration_ms?: number;
-              external_urls?: { spotify: string };
-            }>;
+            items: Array<RawSpotifyTrackItem>;
           };
         }>(`/search?q=${encodeURIComponent(trimmedQuery)}&type=track&limit=1`);
 
@@ -481,6 +652,7 @@ export class SpotifyClient {
             release_date: topTrack.album?.release_date,
             duration_ms: topTrack.duration_ms,
             url: topTrack.external_urls?.spotify,
+            ...(topTrack.external_ids?.isrc ? { isrc: topTrack.external_ids.isrc } : {}),
           });
         } else {
           results.push({
@@ -984,20 +1156,8 @@ export class SpotifyClient {
     const data = await this.request<{
       items: Array<{
         added_at?: string;
-        track?: {
-          uri: string;
-          name: string;
-          artists?: Array<{ name: string }>;
-          album?: { name: string; release_date?: string };
-          duration_ms?: number;
-        } | null;
-        item?: {
-          uri: string;
-          name: string;
-          artists?: Array<{ name: string }>;
-          album?: { name: string; release_date?: string };
-          duration_ms?: number;
-        } | null;
+        track?: RawSpotifyTrackItem | null;
+        item?: RawSpotifyTrackItem | null;
       }>;
     }>(`/me/tracks?limit=${safeLimit}&offset=${Math.max(offset, 0)}`);
 
@@ -1005,15 +1165,7 @@ export class SpotifyClient {
     for (const entry of data.items || []) {
       const item = entry.item || entry.track;
       if (item && item.uri) {
-        tracks.push({
-          uri: item.uri,
-          name: item.name,
-          artists: (item.artists || []).map((a) => a.name),
-          album: item.album?.name,
-          release_date: item.album?.release_date,
-          duration_ms: item.duration_ms,
-          added_at: entry.added_at,
-        });
+        tracks.push(mapRawSpotifyTrack(item, entry.added_at));
       }
     }
 
@@ -1053,23 +1205,10 @@ export class SpotifyClient {
     }
 
     const data = await this.request<{
-      items: Array<{
-        uri: string;
-        name: string;
-        artists?: Array<{ name: string }>;
-        album?: { name: string; release_date?: string };
-        duration_ms?: number;
-      }>;
+      items: Array<RawSpotifyTrackItem>;
     }>(`/me/top/tracks?time_range=${timeRange}&limit=${safeLimit}`);
 
-    return (data.items || []).map((track) => ({
-      uri: track.uri,
-      name: track.name,
-      artists: (track.artists || []).map((a) => a.name),
-      album: track.album?.name,
-      release_date: track.album?.release_date,
-      duration_ms: track.duration_ms,
-    }));
+    return (data.items || []).map((track) => mapRawSpotifyTrack(track));
   }
 
   /**
@@ -1080,13 +1219,7 @@ export class SpotifyClient {
     const data = await this.request<{
       items: Array<{
         played_at: string;
-        track?: {
-          uri: string;
-          name: string;
-          artists?: Array<{ name: string }>;
-          album?: { name: string };
-          duration_ms?: number;
-        } | null;
+        track?: RawSpotifyTrackItem | null;
       }>;
     }>(`/me/player/recently-played?limit=${safeLimit}`);
 
@@ -1100,6 +1233,7 @@ export class SpotifyClient {
           artists: (entry.track.artists || []).map((a) => a.name),
           album: entry.track.album?.name,
           duration_ms: entry.track.duration_ms,
+          ...(entry.track.external_ids?.isrc ? { isrc: entry.track.external_ids.isrc } : {}),
         });
       }
     }
@@ -1120,13 +1254,7 @@ export class SpotifyClient {
         type: string;
         volume_percent: number | null;
       };
-      item?: {
-        uri: string;
-        name: string;
-        artists?: Array<{ name: string }>;
-        album?: { name: string; release_date?: string };
-        duration_ms?: number;
-      } | null;
+      item?: RawSpotifyTrackItem | null;
     } | null>(`/me/player/currently-playing`);
 
     if (!data) {
@@ -1141,16 +1269,298 @@ export class SpotifyClient {
       currently_playing_type: data.currently_playing_type,
       progress_ms: data.progress_ms,
       device: data.device,
-      track: data.item
-        ? {
-            uri: data.item.uri,
-            name: data.item.name,
-            artists: (data.item.artists || []).map((a) => a.name),
-            album: data.item.album?.name,
-            release_date: data.item.album?.release_date,
-            duration_ms: data.item.duration_ms,
-          }
-        : null,
+      track: data.item ? mapRawSpotifyTrack(data.item) : null,
     };
+  }
+
+  // ============================================================================
+  // Controle de Player & Fila (Spotify Connect com Fallback para Contas Free)
+  // ============================================================================
+
+  /**
+   * Lista dispositivos disponíveis no Spotify Connect do usuário.
+   */
+  public async getPlaybackDevices(): Promise<PlaybackDevicesResult> {
+    try {
+      const data = await this.request<{ devices?: SpotifyDevice[] }>("/me/player/devices");
+      return {
+        devices: data?.devices || [],
+      };
+    } catch (err) {
+      if (isPremiumRequiredError(err)) {
+        return {
+          devices: [],
+          premium_required: true,
+          fallback_applied: "open_spotify_app",
+          message:
+            "A listagem/seleção remota de dispositivos via Spotify Connect pode exigir conta Premium. Abra o app do Spotify manualmente no aparelho desejado.",
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Obtém a faixa atual e a fila de reprodução do usuário (com fallback para contas Free).
+   */
+  public async getPlaybackQueue(): Promise<PlaybackQueueResult> {
+    try {
+      const data = await this.request<{
+        currently_playing?: RawSpotifyTrackItem | null;
+        queue?: Array<RawSpotifyTrackItem | null>;
+      }>("/me/player/queue");
+
+      const currentTrack =
+        data?.currently_playing && data.currently_playing.uri
+          ? mapRawSpotifyTrack(data.currently_playing)
+          : null;
+
+      const queueTracks = (data?.queue || [])
+        .filter((item): item is RawSpotifyTrackItem => Boolean(item && item.uri))
+        .map((item) => mapRawSpotifyTrack(item));
+
+      return {
+        currently_playing: currentTrack,
+        queue: queueTracks,
+      };
+    } catch (err) {
+      if (isPremiumRequiredError(err)) {
+        const current = await this.getCurrentPlayback().catch(() => null);
+        return {
+          currently_playing: current?.track ?? null,
+          queue: [],
+          premium_required: true,
+          fallback_applied: "currently_playing_only",
+          message:
+            "A leitura completa da fila (/me/player/queue) requer Spotify Premium. Exibindo apenas a faixa em reprodução no momento (fallback via /me/player/currently-playing).",
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Controla a reprodução do Spotify (play, pause, next, previous) com fallback gracioso para contas Free ou sem dispositivo ativo.
+   */
+  public async controlPlayback(
+    options: ControlPlaybackOptions
+  ): Promise<ControlPlaybackResult> {
+    if (options.context_uri && options.uris && options.uris.length > 0) {
+      throw new Error("Informe apenas 'context_uri' ou 'uris', não ambos simultaneamente.");
+    }
+
+    const deviceQuery = options.device_id
+      ? `?device_id=${encodeURIComponent(options.device_id)}`
+      : "";
+
+    try {
+      switch (options.action) {
+        case "play": {
+          const body: Record<string, unknown> = {};
+          if (options.context_uri) {
+            body.context_uri = cleanContextUri(options.context_uri);
+          } else if (options.uris && options.uris.length > 0) {
+            body.uris = options.uris.map(cleanTrackUri);
+          }
+          if (options.offset_position !== undefined && (body.context_uri || body.uris)) {
+            body.offset = { position: options.offset_position };
+          }
+          if (options.position_ms !== undefined) {
+            body.position_ms = options.position_ms;
+          }
+
+          await this.request(`/me/player/play${deviceQuery}`, {
+            method: "PUT",
+            ...(Object.keys(body).length > 0 ? { body: JSON.stringify(body) } : {}),
+          });
+          break;
+        }
+        case "pause":
+          await this.request(`/me/player/pause${deviceQuery}`, { method: "PUT" });
+          break;
+        case "next":
+          await this.request(`/me/player/next${deviceQuery}`, { method: "POST" });
+          break;
+        case "previous":
+          await this.request(`/me/player/previous${deviceQuery}`, { method: "POST" });
+          break;
+      }
+
+      return {
+        executed: true,
+        action: options.action,
+        ...(options.device_id ? { device_id: options.device_id } : {}),
+        message: `Comando '${options.action}' executado com sucesso no Spotify.`,
+      };
+    } catch (err) {
+      if (isPremiumRequiredError(err)) {
+        const requestedTargets: string[] = [];
+        if (options.context_uri) {
+          const webUrl = spotifyUriToWebUrl(cleanContextUri(options.context_uri));
+          if (webUrl) requestedTargets.push(webUrl);
+        }
+        if (options.uris && options.uris.length > 0) {
+          for (const uri of options.uris) {
+            const webUrl = spotifyUriToWebUrl(cleanTrackUri(uri));
+            if (webUrl) requestedTargets.push(webUrl);
+          }
+        }
+
+        const currentPlayback = await this.getCurrentPlayback().catch(() => null);
+        if (requestedTargets.length === 0 && currentPlayback?.track?.uri) {
+          const currentUrl = spotifyUriToWebUrl(currentPlayback.track.uri);
+          if (currentUrl) requestedTargets.push(currentUrl);
+        }
+
+        return {
+          executed: false,
+          action: options.action,
+          premium_required: true,
+          ...(requestedTargets.length > 0 ? { open_urls: requestedTargets } : {}),
+          current_playback: currentPlayback,
+          message:
+            "O controle remoto de playback via Spotify Web API exige conta Spotify Premium (403 PREMIUM_REQUIRED). Use os links diretos em 'open_urls' para abrir/controlar manualmente no app do Spotify.",
+        };
+      }
+
+      if (isNoActiveDeviceError(err)) {
+        const devicesRes = await this.getPlaybackDevices().catch(() => ({ devices: [] }));
+        return {
+          executed: false,
+          action: options.action,
+          no_active_device: true,
+          available_devices: devicesRes.devices,
+          message:
+            "Nenhum dispositivo ativo do Spotify foi encontrado (404 NO_ACTIVE_DEVICE). Abra o Spotify em um aparelho ou informe um 'device_id' da lista 'available_devices'.",
+        };
+      }
+
+      throw err;
+    }
+  }
+
+  /**
+   * Adiciona faixas à fila de reprodução do usuário com fallback para links diretos ou playlist temporária em contas Free.
+   */
+  public async addToQueue(options: AddToQueueOptions): Promise<AddToQueueResult> {
+    const cleanedUris = options.uris.map(cleanTrackUri).filter(Boolean);
+    if (cleanedUris.length === 0) {
+      return {
+        executed: true,
+        queued_count: 0,
+        queued_uris: [],
+        message: "Nenhuma faixa válida informada para adicionar à fila.",
+      };
+    }
+
+    const deviceParam = options.device_id
+      ? `&device_id=${encodeURIComponent(options.device_id)}`
+      : "";
+
+    const queuedSoFar: string[] = [];
+
+    try {
+      for (const uri of cleanedUris) {
+        await this.request(`/me/player/queue?uri=${encodeURIComponent(uri)}${deviceParam}`, {
+          method: "POST",
+        });
+        queuedSoFar.push(uri);
+      }
+
+      return {
+        executed: true,
+        queued_count: queuedSoFar.length,
+        queued_uris: queuedSoFar,
+        ...(options.device_id ? { device_id: options.device_id } : {}),
+        message: `${queuedSoFar.length} faixa(s) adicionada(s) à fila de reprodução do Spotify.`,
+      };
+    } catch (err) {
+      if (isPremiumRequiredError(err)) {
+        const openUrls = cleanedUris
+          .map((uri) => spotifyUriToWebUrl(uri))
+          .filter((u): u is string => Boolean(u));
+
+        if (options.fallback_to_playlist || options.fallback_playlist_id) {
+          let targetId: string;
+          let targetName: string;
+          let targetUrl: string;
+          let created = false;
+
+          if (options.fallback_playlist_id) {
+            targetId = cleanPlaylistId(options.fallback_playlist_id);
+            targetName = options.fallback_playlist_name?.trim() || "Playlist de Fila";
+            targetUrl = `https://open.spotify.com/playlist/${targetId}`;
+          } else {
+            const desiredName = options.fallback_playlist_name?.trim() || "Fila Temporária (MCP)";
+            const existingPlaylists = await this.listUserPlaylists(50);
+            const matched = existingPlaylists.find(
+              (p) => p.name.trim().toLowerCase() === desiredName.toLowerCase()
+            );
+
+            if (matched) {
+              targetId = matched.id;
+              targetName = matched.name;
+              targetUrl = matched.url;
+            } else {
+              const newPlaylist = await this.createPlaylist(
+                desiredName,
+                "Fila temporária criada pelo mcp-spotify-curator (fallback para conta não-Premium).",
+                false
+              );
+              targetId = newPlaylist.id;
+              targetName = newPlaylist.name;
+              targetUrl = newPlaylist.url;
+              created = true;
+            }
+          }
+
+          await this.addTracksToPlaylist(targetId, cleanedUris);
+
+          return {
+            executed: false,
+            queued_count: 0,
+            queued_uris: [],
+            premium_required: true,
+            fallback_applied: "playlist",
+            fallback_playlist: {
+              id: targetId,
+              name: targetName,
+              url: targetUrl,
+              created,
+              added_tracks: cleanedUris.length,
+            },
+            open_urls: openUrls,
+            message: `A fila remota via API exige Spotify Premium. Como fallback, ${cleanedUris.length} faixa(s) foram adicionadas à playlist '${targetName}' (${targetUrl}) para você reproduzir manualmente.`,
+          };
+        }
+
+        return {
+          executed: false,
+          queued_count: 0,
+          queued_uris: [],
+          premium_required: true,
+          fallback_applied: "direct_links",
+          open_urls: openUrls,
+          message:
+            "Adicionar faixas à fila via Spotify Web API exige conta Premium (403 PREMIUM_REQUIRED). Retornando links diretos em 'open_urls'; se quiser salvar em uma playlist para tocar em sequência, reexecute com 'fallback_to_playlist: true'.",
+        };
+      }
+
+      if (isNoActiveDeviceError(err)) {
+        const devicesRes = await this.getPlaybackDevices().catch(() => ({ devices: [] }));
+        return {
+          executed: false,
+          queued_count: queuedSoFar.length,
+          queued_uris: queuedSoFar,
+          no_active_device: true,
+          fallback_applied: "select_device",
+          available_devices: devicesRes.devices,
+          message:
+            "Nenhum dispositivo ativo encontrado para enfileirar faixas (404 NO_ACTIVE_DEVICE). Abra o Spotify em um dispositivo ou informe um 'device_id' da lista 'available_devices'.",
+        };
+      }
+
+      throw err;
+    }
   }
 }

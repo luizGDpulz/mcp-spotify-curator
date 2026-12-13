@@ -269,4 +269,408 @@ describe("SpotifyClient: API Integration, Backups, Curation & Resilience", () =>
       }
     );
   });
+
+  it("should list playback devices for Premium and degrade gracefully on Free 403 PREMIUM_REQUIRED", async () => {
+    let returnPremiumError = false;
+
+    setupMockFetch((url) => {
+      if (url.includes("/v1/me/player/devices")) {
+        if (returnPremiumError) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                status: 403,
+                message: "Player command failed: Premium required",
+                reason: "PREMIUM_REQUIRED",
+              },
+            }),
+            { status: 403 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            devices: [
+              {
+                id: "dev_pc_1",
+                is_active: true,
+                is_private_session: false,
+                is_restricted: false,
+                name: "Desktop Ubuntu",
+                type: "Computer",
+                volume_percent: 80,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return null;
+    });
+
+    const premiumRes = await client.getPlaybackDevices();
+    assert.equal(premiumRes.devices.length, 1);
+    assert.equal(premiumRes.devices[0].id, "dev_pc_1");
+    assert.equal(premiumRes.premium_required, undefined);
+
+    returnPremiumError = true;
+    const freeRes = await client.getPlaybackDevices();
+    assert.deepEqual(freeRes.devices, []);
+    assert.equal(freeRes.premium_required, true);
+    assert.equal(freeRes.fallback_applied, "open_spotify_app");
+  });
+
+  it("should read playback queue for Premium and fall back to currently-playing on Free", async () => {
+    let isFree = false;
+
+    setupMockFetch((url) => {
+      if (url.includes("/v1/me/player/queue")) {
+        if (isFree) {
+          return new Response(
+            JSON.stringify({
+              error: { message: "Premium required", reason: "PREMIUM_REQUIRED" },
+            }),
+            { status: 403 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            currently_playing: {
+              uri: "spotify:track:now1",
+              name: "Now Playing",
+              artists: [{ name: "Artist A" }],
+            },
+            queue: [
+              {
+                uri: "spotify:track:next1",
+                name: "Up Next",
+                artists: [{ name: "Artist B" }],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/v1/me/player/currently-playing")) {
+        return new Response(
+          JSON.stringify({
+            is_playing: true,
+            item: {
+              uri: "spotify:track:now_free",
+              name: "Free Current Song",
+              artists: [{ name: "Artist C" }],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return null;
+    });
+
+    const premiumQueue = await client.getPlaybackQueue();
+    assert.equal(premiumQueue.currently_playing?.uri, "spotify:track:now1");
+    assert.equal(premiumQueue.queue.length, 1);
+    assert.equal(premiumQueue.queue[0].uri, "spotify:track:next1");
+
+    isFree = true;
+    const freeQueue = await client.getPlaybackQueue();
+    assert.equal(freeQueue.premium_required, true);
+    assert.equal(freeQueue.fallback_applied, "currently_playing_only");
+    assert.equal(freeQueue.currently_playing?.uri, "spotify:track:now_free");
+    assert.deepEqual(freeQueue.queue, []);
+  });
+
+  it("should control playback (play/resume/pause/next/previous) and validate conflicting targets", async () => {
+    const calls: Array<{ method: string; url: string; body: string | null }> = [];
+
+    setupMockFetch((url, init) => {
+      if (url.includes("/v1/me/player/")) {
+        calls.push({
+          method: init?.method || "GET",
+          url,
+          body: init?.body ? String(init.body) : null,
+        });
+        return new Response(null, { status: 204 });
+      }
+      return null;
+    });
+
+    const playContext = await client.controlPlayback({
+      action: "play",
+      context_uri: "https://open.spotify.com/playlist/pl_abc123",
+      offset_position: 2,
+      device_id: "dev_1",
+    });
+    assert.equal(playContext.executed, true);
+    assert.equal(calls[0].method, "PUT");
+    assert.ok(calls[0].url.includes("/me/player/play?device_id=dev_1"));
+    assert.deepEqual(JSON.parse(calls[0].body!), {
+      context_uri: "spotify:playlist:pl_abc123",
+      offset: { position: 2 },
+    });
+
+    const resume = await client.controlPlayback({ action: "play" });
+    assert.equal(resume.executed, true);
+    assert.equal(calls[1].body, null);
+
+    const resumeWithIgnoredOffset = await client.controlPlayback({
+      action: "play",
+      offset_position: 3,
+    });
+    assert.equal(resumeWithIgnoredOffset.executed, true);
+    assert.equal(calls[2].body, null);
+
+    await client.controlPlayback({ action: "pause" });
+    await client.controlPlayback({ action: "next" });
+    await client.controlPlayback({ action: "previous" });
+    assert.equal(calls[3].method, "PUT");
+    assert.ok(calls[3].url.includes("/me/player/pause"));
+    assert.equal(calls[4].method, "POST");
+    assert.ok(calls[4].url.includes("/me/player/next"));
+    assert.equal(calls[5].method, "POST");
+    assert.ok(calls[5].url.includes("/me/player/previous"));
+
+    await assert.rejects(
+      async () => {
+        await client.controlPlayback({
+          action: "play",
+          context_uri: "spotify:playlist:pl1",
+          uris: ["spotify:track:t1"],
+        });
+      },
+      (err: Error) => err.message.includes("context_uri") && err.message.includes("uris")
+    );
+  });
+
+  it("should handle Free 403 PREMIUM_REQUIRED and 404 NO_ACTIVE_DEVICE in controlPlayback without auth hint", async () => {
+    let mode: "free" | "no_device" = "free";
+
+    setupMockFetch((url) => {
+      if (url.includes("/v1/me/player/play")) {
+        if (mode === "free") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                status: 403,
+                message: "Player command failed: Premium required",
+                reason: "PREMIUM_REQUIRED",
+              },
+            }),
+            { status: 403 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: {
+              status: 404,
+              message: "Player command failed: No active device found",
+              reason: "NO_ACTIVE_DEVICE",
+            },
+          }),
+          { status: 404 }
+        );
+      }
+
+      if (url.includes("/v1/me/player/currently-playing")) {
+        return new Response(
+          JSON.stringify({
+            is_playing: false,
+            item: {
+              uri: "spotify:track:playing_now",
+              name: "Playing Now",
+              artists: [{ name: "Artist" }],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url.includes("/v1/me/player/devices")) {
+        return new Response(
+          JSON.stringify({
+            devices: [
+              {
+                id: "phone_1",
+                is_active: false,
+                is_private_session: false,
+                is_restricted: false,
+                name: "iPhone",
+                type: "Smartphone",
+                volume_percent: 50,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      return null;
+    });
+
+    const freeRes = await client.controlPlayback({
+      action: "play",
+      uris: ["track_xyz"],
+    });
+    assert.equal(freeRes.executed, false);
+    assert.equal(freeRes.premium_required, true);
+    assert.deepEqual(freeRes.open_urls, ["https://open.spotify.com/track/track_xyz"]);
+    assert.equal(freeRes.message.includes("auth:setup"), false);
+
+    mode = "no_device";
+    const noDeviceRes = await client.controlPlayback({ action: "play" });
+    assert.equal(noDeviceRes.executed, false);
+    assert.equal(noDeviceRes.no_active_device, true);
+    assert.equal(noDeviceRes.available_devices?.length, 1);
+    assert.equal(noDeviceRes.available_devices?.[0].id, "phone_1");
+  });
+
+  it("should add tracks to queue for Premium and apply direct_links or playlist fallbacks for Free", async () => {
+    let scenario: "premium" | "free" | "no_device" = "premium";
+    let existingPlaylists: Array<{
+      id: string;
+      name: string;
+      description: string | null;
+      items: { total: number };
+      public: boolean;
+      collaborative: boolean;
+      owner: { display_name: string };
+      external_urls: { spotify: string };
+    }> = [];
+    const addedToPlaylists: Array<{ playlistId: string; uris: string[] }> = [];
+    const queuedUrls: string[] = [];
+
+    setupMockFetch((url, init) => {
+      if (url.includes("/v1/me/player/queue")) {
+        if (scenario === "free") {
+          return new Response(
+            JSON.stringify({
+              error: { message: "Premium required", reason: "PREMIUM_REQUIRED" },
+            }),
+            { status: 403 }
+          );
+        }
+        if (scenario === "no_device") {
+          return new Response(
+            JSON.stringify({
+              error: { message: "No active device", reason: "NO_ACTIVE_DEVICE" },
+            }),
+            { status: 404 }
+          );
+        }
+        queuedUrls.push(url);
+        return new Response(null, { status: 204 });
+      }
+
+      if (url.includes("/v1/me/player/devices")) {
+        return new Response(JSON.stringify({ devices: [] }), { status: 200 });
+      }
+
+      if (url.includes("/v1/me/playlists") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ items: existingPlaylists }), { status: 200 });
+      }
+
+      if (url.includes("/v1/me/playlists") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify({
+            id: "pl_temp_created",
+            name: body.name,
+            description: body.description,
+            uri: "spotify:playlist:pl_temp_created",
+            external_urls: { spotify: "https://open.spotify.com/playlist/pl_temp_created" },
+          }),
+          { status: 201 }
+        );
+      }
+
+      const itemsMatch = url.match(/\/v1\/playlists\/([^/]+)\/items/);
+      if (itemsMatch && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        addedToPlaylists.push({ playlistId: itemsMatch[1], uris: body.uris });
+        return new Response(JSON.stringify({ snapshot_id: "snap_q" }), { status: 201 });
+      }
+
+      return null;
+    });
+
+    // 1. Premium multi-track queue
+    const premiumRes = await client.addToQueue({
+      uris: ["track_1", "spotify:track:track_2"],
+      device_id: "dev_pc",
+    });
+    assert.equal(premiumRes.executed, true);
+    assert.equal(premiumRes.queued_count, 2);
+    assert.equal(queuedUrls.length, 2);
+    assert.ok(queuedUrls[0].includes("uri=spotify%3Atrack%3Atrack_1"));
+    assert.ok(queuedUrls[0].includes("device_id=dev_pc"));
+
+    // 2. Free default -> direct_links
+    scenario = "free";
+    const freeDirect = await client.addToQueue({ uris: ["track_1", "track_2"] });
+    assert.equal(freeDirect.executed, false);
+    assert.equal(freeDirect.premium_required, true);
+    assert.equal(freeDirect.fallback_applied, "direct_links");
+    assert.deepEqual(freeDirect.open_urls, [
+      "https://open.spotify.com/track/track_1",
+      "https://open.spotify.com/track/track_2",
+    ]);
+
+    // 3. Free with fallback_to_playlist=true creating new "Fila Temporária (MCP)"
+    const freeCreatePlaylist = await client.addToQueue({
+      uris: ["track_1"],
+      fallback_to_playlist: true,
+    });
+    assert.equal(freeCreatePlaylist.fallback_applied, "playlist");
+    assert.equal(freeCreatePlaylist.fallback_playlist?.created, true);
+    assert.equal(freeCreatePlaylist.fallback_playlist?.id, "pl_temp_created");
+    assert.equal(freeCreatePlaylist.fallback_playlist?.name, "Fila Temporária (MCP)");
+    assert.deepEqual(addedToPlaylists[0], {
+      playlistId: "pl_temp_created",
+      uris: ["spotify:track:track_1"],
+    });
+
+    // 4. Free with fallback_to_playlist=true reusing existing playlist
+    existingPlaylists = [
+      {
+        id: "pl_existing_queue",
+        name: "Fila Temporária (MCP)",
+        description: null,
+        items: { total: 3 },
+        public: false,
+        collaborative: false,
+        owner: { display_name: "Luiz" },
+        external_urls: { spotify: "https://open.spotify.com/playlist/pl_existing_queue" },
+      },
+    ];
+    const freeReusePlaylist = await client.addToQueue({
+      uris: ["track_2"],
+      fallback_to_playlist: true,
+    });
+    assert.equal(freeReusePlaylist.fallback_applied, "playlist");
+    assert.equal(freeReusePlaylist.fallback_playlist?.created, false);
+    assert.equal(freeReusePlaylist.fallback_playlist?.id, "pl_existing_queue");
+    assert.deepEqual(addedToPlaylists[1], {
+      playlistId: "pl_existing_queue",
+      uris: ["spotify:track:track_2"],
+    });
+
+    // 5. Free with explicit fallback_playlist_id
+    const freeExplicitPlaylist = await client.addToQueue({
+      uris: ["track_3"],
+      fallback_playlist_id: "spotify:playlist:pl_custom_99",
+    });
+    assert.equal(freeExplicitPlaylist.fallback_applied, "playlist");
+    assert.equal(freeExplicitPlaylist.fallback_playlist?.created, false);
+    assert.equal(freeExplicitPlaylist.fallback_playlist?.id, "pl_custom_99");
+    assert.deepEqual(addedToPlaylists[2], {
+      playlistId: "pl_custom_99",
+      uris: ["spotify:track:track_3"],
+    });
+
+    // 6. No active device fallback
+    scenario = "no_device";
+    const noDevice = await client.addToQueue({ uris: ["track_1"] });
+    assert.equal(noDevice.executed, false);
+    assert.equal(noDevice.no_active_device, true);
+    assert.equal(noDevice.fallback_applied, "select_device");
+  });
 });

@@ -5,6 +5,8 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import dotenv from "dotenv";
+import { AudioFeaturesClient } from "./audio-features.js";
+import { sequenceDjSet } from "./dj-sequencer.js";
 import { SpotifyClient } from "./spotify.js";
 
 // Carrega variáveis do arquivo .env da raiz do projeto e depois do diretório atual
@@ -13,6 +15,14 @@ dotenv.config({ path: path.resolve(__dirname, "../.env") });
 dotenv.config();
 
 let spotifyClient: SpotifyClient | null = null;
+let audioFeaturesClient: AudioFeaturesClient | null = null;
+
+function getAudioFeaturesClient(): AudioFeaturesClient {
+  if (!audioFeaturesClient) {
+    audioFeaturesClient = new AudioFeaturesClient();
+  }
+  return audioFeaturesClient;
+}
 
 function getSpotifyClient(): SpotifyClient {
   if (spotifyClient) {
@@ -486,6 +496,267 @@ server.registerTool(
 );
 
 // ============================================================================
+// 5.1 Análise Acústica & Sequenciamento DJ (BPM / Camelot / Energia)
+// ============================================================================
+
+server.registerTool(
+  "analyze_playlist_audio_features",
+  {
+    description:
+      "Analisa as faixas de uma playlist consultando ReccoBeats (primário) e Deezer (fallback) com cache local para obter BPM, tonalidade Camelot (1A-12B), energia, danceability e valência.",
+    inputSchema: {
+      playlist_id: z.string().describe("ID, URI ou link da playlist do Spotify."),
+      force_refresh: z
+        .boolean()
+        .optional()
+        .describe(
+          "Se true, ignora o cache local e reconsulta os provedores externos (padrão: false)."
+        ),
+    },
+  },
+  async ({ playlist_id, force_refresh }) => {
+    try {
+      const client = getSpotifyClient();
+      const audioClient = getAudioFeaturesClient();
+      const tracks = await client.getPlaylistTracks(playlist_id);
+      const analysis = await audioClient.getFeaturesForTracks(tracks, {
+        forceRefresh: force_refresh,
+      });
+      return formatJsonToolResponse({
+        playlist_id,
+        stats: analysis.stats,
+        tracks: analysis.tracks,
+      });
+    } catch (err) {
+      return formatToolError("Erro ao analisar audio-features da playlist", err);
+    }
+  }
+);
+
+server.registerTool(
+  "sequence_playlist_dj_set",
+  {
+    description:
+      "Sequencia as faixas de uma playlist como um DJ set combinando compatibilidade harmônica (Camelot Wheel), suavidade de BPM (incluindo half/double-time) e curva de energia. Suporta simulação (dry_run) e cria backup automático antes de aplicar.",
+    inputSchema: {
+      playlist_id: z.string().describe("ID, URI ou link da playlist do Spotify."),
+      profile: z
+        .enum(["warmup_peak_cooldown", "ramp_up", "ramp_down", "harmonic_flow"])
+        .optional()
+        .describe(
+          "Curva do set: 'warmup_peak_cooldown' (padrão: aquece, atinge pico e desacelera), 'ramp_up' (progressão crescente), 'ramp_down' (desaceleração gradual) ou 'harmonic_flow' (máxima compatibilidade harmônica e de BPM)."
+        ),
+      dry_run: z
+        .boolean()
+        .optional()
+        .describe(
+          "Se true, simula o sequenciamento e devolve o relatório completo de transições sem modificar a playlist (padrão: false)."
+        ),
+      start_track_uri: z
+        .string()
+        .optional()
+        .describe("URI ou ID opcional para fixar uma faixa específica na abertura (posição 1) do set."),
+      force_refresh: z
+        .boolean()
+        .optional()
+        .describe("Se true, ignora o cache local de audio-features ao analisar a playlist."),
+    },
+  },
+  async ({ playlist_id, profile, dry_run, start_track_uri, force_refresh }) => {
+    try {
+      const client = getSpotifyClient();
+      const audioClient = getAudioFeaturesClient();
+      const rawTracks = await client.getPlaylistTracks(playlist_id);
+      const enriched = await audioClient.getFeaturesForTracks(rawTracks, {
+        forceRefresh: force_refresh,
+      });
+      const sequenced = sequenceDjSet(enriched.tracks, {
+        profile,
+        startTrackUri: start_track_uri,
+      });
+
+      const isDryRun = dry_run ?? false;
+      let backupId: string | undefined;
+      let applied = false;
+
+      if (!isDryRun && sequenced.ordered_uris.length > 0) {
+        const updateRes = await client.updatePlaylistTracks(
+          playlist_id,
+          sequenced.ordered_uris,
+          {
+            reason: `dj_set_${sequenced.profile}`,
+            prefetchedTracks: rawTracks,
+          }
+        );
+        backupId = updateRes.backup_id;
+        applied = true;
+      }
+
+      return formatJsonToolResponse({
+        playlist_id,
+        dry_run: isDryRun,
+        applied,
+        backup_id: backupId,
+        feature_stats: enriched.stats,
+        ...sequenced,
+      });
+    } catch (err) {
+      return formatToolError("Erro ao sequenciar playlist como DJ set", err);
+    }
+  }
+);
+
+// ============================================================================
+// 5.2 Controle de Player & Fila (Spotify Connect com Fallback Free)
+// ============================================================================
+
+server.registerTool(
+  "get_playback_devices",
+  {
+    description:
+      "Lista os dispositivos disponíveis no Spotify Connect do usuário (com fallback informativo para contas Free).",
+    inputSchema: {},
+  },
+  async () => {
+    try {
+      const client = getSpotifyClient();
+      const devices = await client.getPlaybackDevices();
+      return formatJsonToolResponse(devices);
+    } catch (err) {
+      return formatToolError("Erro ao listar dispositivos de reprodução", err);
+    }
+  }
+);
+
+server.registerTool(
+  "get_playback_queue",
+  {
+    description:
+      "Mostra a faixa em reprodução atual e a fila de próximas faixas do Spotify (em contas Free faz fallback exibindo a faixa atual).",
+    inputSchema: {},
+  },
+  async () => {
+    try {
+      const client = getSpotifyClient();
+      const queue = await client.getPlaybackQueue();
+      return formatJsonToolResponse(queue);
+    } catch (err) {
+      return formatToolError("Erro ao obter fila de reprodução", err);
+    }
+  }
+);
+
+server.registerTool(
+  "control_playback",
+  {
+    description:
+      "Controla a reprodução remota no Spotify Connect (play, pause, next, previous). Requer Spotify Premium para controle ativo; em contas Free ou sem dispositivo ativo retorna fallback estruturado com links diretos ou dispositivos disponíveis.",
+    inputSchema: {
+      action: z
+        .enum(["play", "pause", "next", "previous"])
+        .describe("Ação desejada no player: 'play', 'pause', 'next' ou 'previous'."),
+      device_id: z
+        .string()
+        .optional()
+        .describe("ID opcional do dispositivo destino (obtido via 'get_playback_devices')."),
+      context_uri: z
+        .string()
+        .optional()
+        .describe(
+          "URI ou link opcional de playlist, álbum ou artista para tocar (válido apenas em action='play')."
+        ),
+      uris: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "Lista opcional de URIs ou IDs de faixas específicas para tocar (apenas em action='play'; não use junto com context_uri)."
+        ),
+      offset_position: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Índice baseado em zero da faixa inicial dentro de context_uri/uris."),
+      position_ms: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Posição inicial em milissegundos dentro da faixa."),
+    },
+  },
+  async ({ action, device_id, context_uri, uris, offset_position, position_ms }) => {
+    try {
+      const client = getSpotifyClient();
+      const result = await client.controlPlayback({
+        action,
+        device_id,
+        context_uri,
+        uris,
+        offset_position,
+        position_ms,
+      });
+      return formatJsonToolResponse(result);
+    } catch (err) {
+      return formatToolError("Erro ao controlar reprodução do Spotify", err);
+    }
+  }
+);
+
+server.registerTool(
+  "add_to_queue",
+  {
+    description:
+      "Adiciona uma ou mais faixas à fila de reprodução do Spotify. Em contas Free (403 PREMIUM_REQUIRED), retorna links diretos ou salva na playlist temporária 'Fila Temporária (MCP)' quando fallback_to_playlist=true.",
+    inputSchema: {
+      uris: z
+        .array(z.string())
+        .min(1)
+        .describe("Lista de URIs, links ou IDs das faixas a enfileirar."),
+      device_id: z
+        .string()
+        .optional()
+        .describe("ID opcional do dispositivo destino (obtido via 'get_playback_devices')."),
+      fallback_to_playlist: z
+        .boolean()
+        .optional()
+        .describe(
+          "Se true em conta Free, cria ou reutiliza uma playlist temporária e adiciona as faixas nela como alternativa à fila."
+        ),
+      fallback_playlist_id: z
+        .string()
+        .optional()
+        .describe("ID, URI ou link opcional de uma playlist específica para usar como fila em conta Free."),
+      fallback_playlist_name: z
+        .string()
+        .optional()
+        .describe("Nome customizado para a playlist temporária de fallback (padrão: 'Fila Temporária (MCP)')."),
+    },
+  },
+  async ({
+    uris,
+    device_id,
+    fallback_to_playlist,
+    fallback_playlist_id,
+    fallback_playlist_name,
+  }) => {
+    try {
+      const client = getSpotifyClient();
+      const result = await client.addToQueue({
+        uris,
+        device_id,
+        fallback_to_playlist,
+        fallback_playlist_id,
+        fallback_playlist_name,
+      });
+      return formatJsonToolResponse(result);
+    } catch (err) {
+      return formatToolError("Erro ao adicionar faixas à fila", err);
+    }
+  }
+);
+
+// ============================================================================
 // 6. MCP Resources (Fase 4)
 // ============================================================================
 
@@ -654,9 +925,57 @@ server.registerPrompt(
 
 Siga este fluxo:
 1. Se necessário, use 'list_user_playlists' para descobrir o ID exato da playlist "${playlist_name_or_id}".
-2. Obtenha todas as faixas atuais com 'get_playlist_tracks'.
-3. Remova eventuais duplicatas e ordene a lista completa de URIs pensando no ritmo, estilo, época e energia de cada música para criar uma narrativa sonora coesa (preservando todas as músicas únicas).
-4. Atualize a playlist usando 'update_playlist_tracks' (o backup automático será salvo) e me explique como você estruturou os blocos da playlist.`,
+2. Opcionalmente remova duplicatas antes com 'deduplicate_playlist'.
+3. Inspecione os metadados acústicos reais (BPM, Camelot e energia) usando 'analyze_playlist_audio_features'.
+4. Execute 'sequence_playlist_dj_set' com o perfil mais adequado ao objetivo ('warmup_peak_cooldown', 'ramp_up', 'ramp_down' ou 'harmonic_flow'), primeiro em 'dry_run: true' se quiser conferir o relatório de transições e depois aplicando com 'dry_run: false' (o backup automático será salvo).
+5. Apresente o resumo das transições, faixa de BPM, percentual harmônico e o ID do backup gerado.`,
+          },
+        },
+      ],
+    };
+  }
+);
+
+server.registerPrompt(
+  "dj-set-builder",
+  {
+    description:
+      "Workflow completo de DJ para analisar BPM/Camelot de uma playlist, simular o sequenciamento harmônico, aplicar a ordem e opcionalmente iniciar/enfileirar no player.",
+    argsSchema: {
+      playlist_name_or_id: z
+        .string()
+        .describe("Nome ou ID da playlist base do DJ set."),
+      profile: z
+        .string()
+        .optional()
+        .describe(
+          "Perfil da curva de energia: 'warmup_peak_cooldown', 'ramp_up', 'ramp_down' ou 'harmonic_flow'."
+        ),
+      start_track: z
+        .string()
+        .optional()
+        .describe("Nome ou URI opcional da música de abertura do set."),
+    },
+  },
+  ({ playlist_name_or_id, profile, start_track }) => {
+    const selectedProfile = profile || "warmup_peak_cooldown";
+    const openerHint = start_track
+      ? `\n3. Identifique o URI de "${start_track}" na playlist para passá-lo como 'start_track_uri'.`
+      : "";
+    return {
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: `Monte e sequencie um DJ set profissional a partir da playlist "${playlist_name_or_id}" usando o perfil "${selectedProfile}".
+
+Siga este fluxo:
+1. Localize o ID da playlist com 'list_user_playlists' caso não tenha sido informado um ID/URI.
+2. Analise cobertura de BPM, Camelot Wheel e energia com 'analyze_playlist_audio_features'.${openerHint}
+4. Simule primeiro com 'sequence_playlist_dj_set' ('dry_run: true', 'profile: "${selectedProfile}"') para revisar os saltos de BPM, compatibilidade harmônica e quaisquer faixas sem metadados preservadas ao final.
+5. Aplique a ordenação com 'sequence_playlist_dj_set' ('dry_run: false') e apresente o resumo (faixa de BPM, % de compatibilidade Camelot, score médio de transição e backup_id).
+6. Se eu pedir para tocar em seguida, use 'control_playback' ou 'add_to_queue' (respeitando o fallback automático se a conta não for Premium).`,
           },
         },
       ],
