@@ -412,15 +412,22 @@ describe("SpotifyClient: API Integration, Backups, Curation & Resilience", () =>
     assert.equal(resume.executed, true);
     assert.equal(calls[1].body, null);
 
+    const resumeWithIgnoredOffset = await client.controlPlayback({
+      action: "play",
+      offset_position: 3,
+    });
+    assert.equal(resumeWithIgnoredOffset.executed, true);
+    assert.equal(calls[2].body, null);
+
     await client.controlPlayback({ action: "pause" });
     await client.controlPlayback({ action: "next" });
     await client.controlPlayback({ action: "previous" });
-    assert.equal(calls[2].method, "PUT");
-    assert.ok(calls[2].url.includes("/me/player/pause"));
-    assert.equal(calls[3].method, "POST");
-    assert.ok(calls[3].url.includes("/me/player/next"));
+    assert.equal(calls[3].method, "PUT");
+    assert.ok(calls[3].url.includes("/me/player/pause"));
     assert.equal(calls[4].method, "POST");
-    assert.ok(calls[4].url.includes("/me/player/previous"));
+    assert.ok(calls[4].url.includes("/me/player/next"));
+    assert.equal(calls[5].method, "POST");
+    assert.ok(calls[5].url.includes("/me/player/previous"));
 
     await assert.rejects(
       async () => {

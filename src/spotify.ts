@@ -1362,7 +1362,7 @@ export class SpotifyClient {
           } else if (options.uris && options.uris.length > 0) {
             body.uris = options.uris.map(cleanTrackUri);
           }
-          if (options.offset_position !== undefined) {
+          if (options.offset_position !== undefined && (body.context_uri || body.uris)) {
             body.offset = { position: options.offset_position };
           }
           if (options.position_ms !== undefined) {
