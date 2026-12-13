@@ -18,6 +18,17 @@ export interface SpotifyTrack {
   release_date?: string;
   duration_ms?: number;
   added_at?: string;
+  isrc?: string;
+}
+
+interface RawSpotifyTrackItem {
+  uri: string;
+  name: string;
+  artists?: Array<{ name: string }>;
+  album?: { name: string; release_date?: string };
+  duration_ms?: number;
+  external_ids?: { isrc?: string };
+  external_urls?: { spotify: string };
 }
 
 export interface SpotifyArtist {
@@ -50,6 +61,7 @@ export interface SearchTrackResult {
   release_date?: string;
   duration_ms?: number;
   url?: string;
+  isrc?: string;
 }
 
 export interface RecentlyPlayedItem {
@@ -59,6 +71,7 @@ export interface RecentlyPlayedItem {
   artists: string[];
   album?: string;
   duration_ms?: number;
+  isrc?: string;
 }
 
 export interface CurrentPlaybackInfo {
@@ -153,6 +166,48 @@ export function cleanTrackUri(input: string): string {
     return `spotify:track:${trimmed}`;
   }
   return trimmed;
+}
+
+export function extractTrackId(input: string): string | null {
+  const uri = cleanTrackUri(input);
+  if (uri.startsWith("spotify:track:")) {
+    const id = uri.slice("spotify:track:".length);
+    return id || null;
+  }
+  return null;
+}
+
+export function spotifyUriToWebUrl(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^https?:\/\/open\.spotify\.com\/.+/i.test(trimmed)) {
+    return trimmed;
+  }
+  const uriMatch = trimmed.match(/^spotify:(track|playlist|album|artist|episode):([a-zA-Z0-9_]+)$/);
+  if (uriMatch) {
+    return `https://open.spotify.com/${uriMatch[1]}/${uriMatch[2]}`;
+  }
+  const cleanedTrack = cleanTrackUri(trimmed);
+  const trackMatch = cleanedTrack.match(/^spotify:track:([a-zA-Z0-9_]+)$/);
+  if (trackMatch) {
+    return `https://open.spotify.com/track/${trackMatch[1]}`;
+  }
+  return null;
+}
+
+function mapRawSpotifyTrack(item: RawSpotifyTrackItem, addedAt?: string): SpotifyTrack {
+  return {
+    uri: item.uri,
+    name: item.name,
+    artists: (item.artists || []).map((a) => a.name),
+    album: item.album?.name,
+    release_date: item.album?.release_date,
+    duration_ms: item.duration_ms,
+    ...(addedAt !== undefined ? { added_at: addedAt } : {}),
+    ...(item.external_ids?.isrc ? { isrc: item.external_ids.isrc } : {}),
+  };
 }
 
 /**
@@ -396,20 +451,8 @@ export class SpotifyClient {
       const data = await this.request<{
         items: Array<{
           added_at?: string;
-          track?: {
-            uri: string;
-            name: string;
-            artists?: Array<{ name: string }>;
-            album?: { name: string; release_date?: string };
-            duration_ms?: number;
-          } | null;
-          item?: {
-            uri: string;
-            name: string;
-            artists?: Array<{ name: string }>;
-            album?: { name: string; release_date?: string };
-            duration_ms?: number;
-          } | null;
+          track?: RawSpotifyTrackItem | null;
+          item?: RawSpotifyTrackItem | null;
         }>;
         total: number;
         next: string | null;
@@ -422,15 +465,7 @@ export class SpotifyClient {
       for (const entry of data.items) {
         const item = entry.item || entry.track;
         if (item && item.uri) {
-          tracks.push({
-            uri: item.uri,
-            name: item.name,
-            artists: (item.artists || []).map((a) => a.name),
-            album: item.album?.name,
-            release_date: item.album?.release_date,
-            duration_ms: item.duration_ms,
-            added_at: entry.added_at,
-          });
+          tracks.push(mapRawSpotifyTrack(item, entry.added_at));
         }
       }
 
@@ -458,14 +493,7 @@ export class SpotifyClient {
       try {
         const data = await this.request<{
           tracks?: {
-            items: Array<{
-              uri: string;
-              name: string;
-              artists?: Array<{ name: string }>;
-              album?: { name: string; release_date?: string };
-              duration_ms?: number;
-              external_urls?: { spotify: string };
-            }>;
+            items: Array<RawSpotifyTrackItem>;
           };
         }>(`/search?q=${encodeURIComponent(trimmedQuery)}&type=track&limit=1`);
 
@@ -481,6 +509,7 @@ export class SpotifyClient {
             release_date: topTrack.album?.release_date,
             duration_ms: topTrack.duration_ms,
             url: topTrack.external_urls?.spotify,
+            ...(topTrack.external_ids?.isrc ? { isrc: topTrack.external_ids.isrc } : {}),
           });
         } else {
           results.push({
@@ -984,20 +1013,8 @@ export class SpotifyClient {
     const data = await this.request<{
       items: Array<{
         added_at?: string;
-        track?: {
-          uri: string;
-          name: string;
-          artists?: Array<{ name: string }>;
-          album?: { name: string; release_date?: string };
-          duration_ms?: number;
-        } | null;
-        item?: {
-          uri: string;
-          name: string;
-          artists?: Array<{ name: string }>;
-          album?: { name: string; release_date?: string };
-          duration_ms?: number;
-        } | null;
+        track?: RawSpotifyTrackItem | null;
+        item?: RawSpotifyTrackItem | null;
       }>;
     }>(`/me/tracks?limit=${safeLimit}&offset=${Math.max(offset, 0)}`);
 
@@ -1005,15 +1022,7 @@ export class SpotifyClient {
     for (const entry of data.items || []) {
       const item = entry.item || entry.track;
       if (item && item.uri) {
-        tracks.push({
-          uri: item.uri,
-          name: item.name,
-          artists: (item.artists || []).map((a) => a.name),
-          album: item.album?.name,
-          release_date: item.album?.release_date,
-          duration_ms: item.duration_ms,
-          added_at: entry.added_at,
-        });
+        tracks.push(mapRawSpotifyTrack(item, entry.added_at));
       }
     }
 
@@ -1053,23 +1062,10 @@ export class SpotifyClient {
     }
 
     const data = await this.request<{
-      items: Array<{
-        uri: string;
-        name: string;
-        artists?: Array<{ name: string }>;
-        album?: { name: string; release_date?: string };
-        duration_ms?: number;
-      }>;
+      items: Array<RawSpotifyTrackItem>;
     }>(`/me/top/tracks?time_range=${timeRange}&limit=${safeLimit}`);
 
-    return (data.items || []).map((track) => ({
-      uri: track.uri,
-      name: track.name,
-      artists: (track.artists || []).map((a) => a.name),
-      album: track.album?.name,
-      release_date: track.album?.release_date,
-      duration_ms: track.duration_ms,
-    }));
+    return (data.items || []).map((track) => mapRawSpotifyTrack(track));
   }
 
   /**
@@ -1080,13 +1076,7 @@ export class SpotifyClient {
     const data = await this.request<{
       items: Array<{
         played_at: string;
-        track?: {
-          uri: string;
-          name: string;
-          artists?: Array<{ name: string }>;
-          album?: { name: string };
-          duration_ms?: number;
-        } | null;
+        track?: RawSpotifyTrackItem | null;
       }>;
     }>(`/me/player/recently-played?limit=${safeLimit}`);
 
@@ -1100,6 +1090,7 @@ export class SpotifyClient {
           artists: (entry.track.artists || []).map((a) => a.name),
           album: entry.track.album?.name,
           duration_ms: entry.track.duration_ms,
+          ...(entry.track.external_ids?.isrc ? { isrc: entry.track.external_ids.isrc } : {}),
         });
       }
     }
@@ -1120,13 +1111,7 @@ export class SpotifyClient {
         type: string;
         volume_percent: number | null;
       };
-      item?: {
-        uri: string;
-        name: string;
-        artists?: Array<{ name: string }>;
-        album?: { name: string; release_date?: string };
-        duration_ms?: number;
-      } | null;
+      item?: RawSpotifyTrackItem | null;
     } | null>(`/me/player/currently-playing`);
 
     if (!data) {
@@ -1141,16 +1126,7 @@ export class SpotifyClient {
       currently_playing_type: data.currently_playing_type,
       progress_ms: data.progress_ms,
       device: data.device,
-      track: data.item
-        ? {
-            uri: data.item.uri,
-            name: data.item.name,
-            artists: (data.item.artists || []).map((a) => a.name),
-            album: data.item.album?.name,
-            release_date: data.item.album?.release_date,
-            duration_ms: data.item.duration_ms,
-          }
-        : null,
+      track: data.item ? mapRawSpotifyTrack(data.item) : null,
     };
   }
 }
