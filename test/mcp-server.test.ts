@@ -28,11 +28,11 @@ describe("MCP Server Integration: Tools, Schemas, Resources & Prompts", () => {
     fs.rmSync(tmpBackupDir, { recursive: true, force: true });
   });
 
-  it("should register all 15 expected MCP tools with valid schemas", async () => {
+  it("should register all 21 expected MCP tools with valid schemas", async () => {
     const result = await client.listTools();
     const toolNames = result.tools.map((t) => t.name);
 
-    assert.equal(toolNames.length, 15);
+    assert.equal(toolNames.length, 21);
 
     const expectedTools = [
       "list_user_playlists",
@@ -44,12 +44,18 @@ describe("MCP Server Integration: Tools, Schemas, Resources & Prompts", () => {
       "remove_tracks_from_playlist",
       "deduplicate_playlist",
       "sort_playlist_by",
+      "analyze_playlist_audio_features",
+      "sequence_playlist_dj_set",
       "list_playlist_backups",
       "restore_playlist_backup",
       "get_user_saved_tracks",
       "get_user_top_items",
       "get_recently_played",
       "get_current_playback",
+      "get_playback_devices",
+      "get_playback_queue",
+      "control_playback",
+      "add_to_queue",
     ];
 
     for (const expected of expectedTools) {
@@ -69,13 +75,15 @@ describe("MCP Server Integration: Tools, Schemas, Resources & Prompts", () => {
     assert.ok(uris.includes("spotify://me/top-tracks"));
   });
 
-  it("should register MCP prompts with guidance workflows", async () => {
+  it("should register all 4 MCP prompts with guidance workflows", async () => {
     const result = await client.listPrompts();
     const promptNames = result.prompts.map((p) => p.name);
 
+    assert.equal(promptNames.length, 4);
     assert.ok(promptNames.includes("curate-genre-playlist"));
     assert.ok(promptNames.includes("smooth-transition-sorter"));
     assert.ok(promptNames.includes("clean-and-deduplicate"));
+    assert.ok(promptNames.includes("dj-set-builder"));
   });
 
   it("should execute list_playlist_backups tool and return structured content", async () => {
@@ -91,7 +99,7 @@ describe("MCP Server Integration: Tools, Schemas, Resources & Prompts", () => {
   });
 
   it("should return an error response when arguments violate Zod schema constraints", async () => {
-    const response = await client.callTool({
+    const sortResponse = await client.callTool({
       name: "sort_playlist_by",
       arguments: {
         playlist_id: "pl_test",
@@ -99,7 +107,28 @@ describe("MCP Server Integration: Tools, Schemas, Resources & Prompts", () => {
       },
     });
 
-    assert.equal(response.isError, true);
-    assert.ok(response.content.length > 0);
+    assert.equal(sortResponse.isError, true);
+    assert.ok(sortResponse.content.length > 0);
+
+    const controlResponse = await client.callTool({
+      name: "control_playback",
+      arguments: {
+        action: "rewind_tape", // Enum violation
+      },
+    });
+
+    assert.equal(controlResponse.isError, true);
+    assert.ok(controlResponse.content.length > 0);
+
+    const djResponse = await client.callTool({
+      name: "sequence_playlist_dj_set",
+      arguments: {
+        playlist_id: "pl_test",
+        profile: "random_chaos", // Enum violation
+      },
+    });
+
+    assert.equal(djResponse.isError, true);
+    assert.ok(djResponse.content.length > 0);
   });
 });
